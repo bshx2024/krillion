@@ -58,6 +58,12 @@ function identifyReferrer(referrerUrl) {
   }
 }
 
+const LEGACY_STATS_KEY = 'krillion_crawler_analytics';
+const BOT_META_KEY = 'krillion_bot_meta';
+const BOT_DAILY_KEY = 'krillion_bot_daily';
+const BOT_UPDATED_KEY = 'krillion_bot_last_updated';
+const MAX_VISITOR_IPS_PER_BUCKET = 1000;
+
 // 内存暂存（当未配置 Redis 时提供单实例临时会话演示）
 let inMemoryStats = {
   isConfigured: false,
@@ -68,7 +74,122 @@ let inMemoryStats = {
   lastUpdated: getBeijingTime().dateStr
 };
 
-async function getStatsFromRedis() {
+function parseRedisHash(raw) {
+  if (!raw) return {};
+  if (Array.isArray(raw)) {
+    const out = {};
+    for (let i = 0; i + 1 < raw.length; i += 2) {
+      out[String(raw[i])] = raw[i + 1];
+    }
+    return out;
+  }
+  if (typeof raw === 'object') {
+    return { ...raw };
+  }
+  return {};
+}
+
+function pruneVisitorIps(visitorIps, currentDay) {
+  if (!visitorIps || typeof visitorIps !== 'object') return {};
+  const suffix = `:${currentDay}`;
+  const pruned = {};
+  for (const [key, ips] of Object.entries(visitorIps)) {
+    if (!key.endsWith(suffix) || !Array.isArray(ips)) continue;
+    pruned[key] = ips.length > MAX_VISITOR_IPS_PER_BUCKET
+      ? ips.slice(-MAX_VISITOR_IPS_PER_BUCKET)
+      : ips;
+  }
+  return pruned;
+}
+
+function toPublicStats(stats) {
+  const { visitorIps: _omitVisitorIps, ...publicView } = stats;
+  return publicView;
+}
+
+function mergeBotMetrics(baseStats, botMeta, botDaily, botLastUpdated) {
+  const mergedBots = {};
+  for (const [botId, record] of Object.entries(baseStats.bots || {})) {
+    mergedBots[botId] = {
+      ...record,
+      dailyPages: { ...(record?.dailyPages || {}) }
+    };
+  }
+
+  const botIds = new Set();
+  for (const field of Object.keys(botMeta)) {
+    const sep = field.indexOf(':');
+    if (sep > 0) botIds.add(field.slice(0, sep));
+  }
+  for (const field of Object.keys(botDaily)) {
+    const sep = field.indexOf(':');
+    if (sep > 0) botIds.add(field.slice(0, sep));
+  }
+
+  for (const botId of botIds) {
+    const botDef = KNOWN_BOTS.find(b => b.id === botId);
+    const metaFirstSeen = botMeta[`${botId}:firstSeen`] || null;
+    const metaFirstPageSeen = botMeta[`${botId}:firstPageSeen`] || null;
+
+    if (!mergedBots[botId]) {
+      const firstSeen = metaFirstSeen || metaFirstPageSeen || '-';
+      const firstPageSeen = metaFirstPageSeen
+        ? (metaFirstPageSeen === firstSeen ? '同时' : metaFirstPageSeen)
+        : null;
+      mergedBots[botId] = {
+        name: botDef ? botDef.name : botId,
+        firstSeen,
+        actionNote: '',
+        firstPageSeen,
+        dailyPages: {}
+      };
+    } else if (!mergedBots[botId].firstPageSeen && metaFirstPageSeen) {
+      mergedBots[botId].firstPageSeen = metaFirstPageSeen;
+    }
+
+    const prefix = `${botId}:`;
+    for (const [field, rawCount] of Object.entries(botDaily)) {
+      if (!field.startsWith(prefix)) continue;
+      const day = field.slice(prefix.length);
+      const count = Number(rawCount) || 0;
+      if (count > 0) {
+        mergedBots[botId].dailyPages[day] = (mergedBots[botId].dailyPages[day] || 0) + count;
+      }
+    }
+  }
+
+  let lastUpdated = baseStats.lastUpdated;
+  if (botLastUpdated && (!lastUpdated || String(botLastUpdated) > String(lastUpdated))) {
+    lastUpdated = String(botLastUpdated);
+  }
+
+  return toPublicStats({
+    ...baseStats,
+    bots: mergedBots,
+    lastUpdated
+  });
+}
+
+async function runRedisPipeline(commands) {
+  const redisUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!redisUrl || !redisToken) {
+    return null;
+  }
+
+  const baseUrl = redisUrl.replace(/\/+$/, '');
+  const res = await fetch(`${baseUrl}/pipeline`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${redisToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(commands)
+  });
+  return res.json();
+}
+
+async function getBaseStatsFromRedis() {
   const redisUrl = process.env.UPSTASH_REDIS_REST_URL;
   const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
 
@@ -77,7 +198,8 @@ async function getStatsFromRedis() {
   }
 
   try {
-    const res = await fetch(`${redisUrl}/get/krillion_crawler_analytics`, {
+    const baseUrl = redisUrl.replace(/\/+$/, '');
+    const res = await fetch(`${baseUrl}/get/${LEGACY_STATS_KEY}`, {
       headers: { Authorization: `Bearer ${redisToken}` }
     });
     const data = await res.json();
@@ -92,6 +214,40 @@ async function getStatsFromRedis() {
   return { ...inMemoryStats, isConfigured: true };
 }
 
+async function getMergedStatsFromRedis() {
+  const redisUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+
+  if (!redisUrl || !redisToken) {
+    return toPublicStats({ ...inMemoryStats, isConfigured: false });
+  }
+
+  try {
+    const results = await runRedisPipeline([
+      ['GET', LEGACY_STATS_KEY],
+      ['HGETALL', BOT_META_KEY],
+      ['HGETALL', BOT_DAILY_KEY],
+      ['GET', BOT_UPDATED_KEY]
+    ]);
+
+    let baseStats = { ...inMemoryStats, isConfigured: true };
+    const legacyRaw = results?.[0]?.result;
+    if (legacyRaw) {
+      const parsed = typeof legacyRaw === 'string' ? JSON.parse(legacyRaw) : legacyRaw;
+      baseStats = { ...parsed, isConfigured: true };
+    }
+
+    const botMeta = parseRedisHash(results?.[1]?.result);
+    const botDaily = parseRedisHash(results?.[2]?.result);
+    const botLastUpdated = results?.[3]?.result || null;
+
+    return mergeBotMetrics(baseStats, botMeta, botDaily, botLastUpdated);
+  } catch (err) {
+    console.error('Failed to read merged stats from Upstash Redis:', err);
+    return toPublicStats({ ...inMemoryStats, isConfigured: true });
+  }
+}
+
 async function saveStatsToRedis(stats) {
   const redisUrl = process.env.UPSTASH_REDIS_REST_URL;
   const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
@@ -103,8 +259,9 @@ async function saveStatsToRedis(stats) {
   }
 
   try {
+    const baseUrl = redisUrl.replace(/\/+$/, '');
     const payload = JSON.stringify({ ...stats, isConfigured: true });
-    await fetch(`${redisUrl}/set/krillion_crawler_analytics`, {
+    await fetch(`${baseUrl}/set/${LEGACY_STATS_KEY}`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${redisToken}`,
@@ -135,14 +292,38 @@ export default async function handler(req, res) {
   // 1. POST 请求：上报或调试
   if (req.method === 'POST') {
     const body = req.body || {};
-    const stats = await getStatsFromRedis();
+
+    // 重置统计
+    if (body.action === 'reset') {
+      const fresh = {
+        isConfigured: Boolean(process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN),
+        bots: {},
+        visitors: {},
+        visitorIps: {},
+        initTime: bj.full,
+        lastUpdated: bj.dateStr
+      };
+      await saveStatsToRedis(fresh);
+      try {
+        await runRedisPipeline([
+          ['DEL', BOT_META_KEY, BOT_DAILY_KEY, BOT_UPDATED_KEY]
+        ]);
+      } catch (err) {
+        console.error('Failed to clear bot keys in Upstash Redis:', err);
+      }
+      return res.status(200).json({ ok: true, stats: toPublicStats(fresh) });
+    }
+
+    const stats = await getBaseStatsFromRedis();
 
     // 访客静默心跳上报
     if (body.action === 'track_visit') {
       const isBrowser = /mozilla/i.test(ua) && !/bot|spider|crawl|slurp|curl|wget|python|headless/i.test(ua);
       if (isBrowser) {
         if (!stats.visitors) stats.visitors = {};
-        if (!stats.visitorIps) stats.visitorIps = {};
+        const prevIpKeyCount = Object.keys(stats.visitorIps || {}).length;
+        stats.visitorIps = pruneVisitorIps(stats.visitorIps, bj.day);
+        let hasChanges = Object.keys(stats.visitorIps).length !== prevIpKeyCount;
 
         const ref = body.referrer || req.headers['referer'] || '';
         const ip = (req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '127.0.0.1').split(',')[0].trim();
@@ -160,6 +341,7 @@ export default async function handler(req, res) {
             },
             dailyCounts: {}
           };
+          hasChanges = true;
         }
 
         const uvKey = `${source}:${bj.day}`;
@@ -168,10 +350,16 @@ export default async function handler(req, res) {
         }
 
         if (!stats.visitorIps[uvKey].includes(ip)) {
-          stats.visitorIps[uvKey].push(ip);
+          if (stats.visitorIps[uvKey].length < MAX_VISITOR_IPS_PER_BUCKET) {
+            stats.visitorIps[uvKey].push(ip);
+          }
           const vRecord = stats.visitors[source];
           vRecord.dailyCounts[bj.day] = (vRecord.dailyCounts[bj.day] || 0) + 1;
           stats.lastUpdated = bj.dateStr;
+          hasChanges = true;
+        }
+
+        if (hasChanges) {
           await saveStatsToRedis(stats);
         }
       }
@@ -194,7 +382,8 @@ export default async function handler(req, res) {
       stats.bots[bot.id].dailyPages[bj.day] = (stats.bots[bot.id].dailyPages[bj.day] || 0) + 1;
       stats.lastUpdated = bj.dateStr;
       await saveStatsToRedis(stats);
-      return res.status(200).json({ ok: true, stats });
+      const merged = await getMergedStatsFromRedis();
+      return res.status(200).json({ ok: true, stats: merged });
     }
 
     // 模拟访客
@@ -214,42 +403,42 @@ export default async function handler(req, res) {
       stats.visitors[source].dailyCounts[bj.day] = (stats.visitors[source].dailyCounts[bj.day] || 0) + 1;
       stats.lastUpdated = bj.dateStr;
       await saveStatsToRedis(stats);
-      return res.status(200).json({ ok: true, stats });
-    }
-
-    // 重置统计
-    if (body.action === 'reset') {
-      const fresh = {
-        isConfigured: Boolean(process.env.UPSTASH_REDIS_REST_URL),
-        bots: {},
-        visitors: {},
-        visitorIps: {},
-        initTime: bj.full,
-        lastUpdated: bj.dateStr
-      };
-      await saveStatsToRedis(fresh);
-      return res.status(200).json({ ok: true, stats: fresh });
+      const merged = await getMergedStatsFromRedis();
+      return res.status(200).json({ ok: true, stats: merged });
     }
   }
 
-  // 2. GET 请求：返回统计数据，同时检查爬虫
-  const stats = await getStatsFromRedis();
+  // 2. GET 请求：返回统计数据，同时检查直访接口的已知爬虫
   const matchedBot = KNOWN_BOTS.find(b => b.match.test(ua));
   if (matchedBot) {
-    if (!stats.bots) stats.bots = {};
-    if (!stats.bots[matchedBot.id]) {
-      stats.bots[matchedBot.id] = {
-        name: matchedBot.name,
-        firstSeen: bj.full,
-        actionNote: '（直访统计接口）',
-        firstPageSeen: '同时',
-        dailyPages: {}
-      };
+    if (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) {
+      try {
+        await runRedisPipeline([
+          ['HSETNX', BOT_META_KEY, `${matchedBot.id}:firstSeen`, bj.full],
+          ['HSETNX', BOT_META_KEY, `${matchedBot.id}:firstPageSeen`, bj.full],
+          ['HINCRBY', BOT_DAILY_KEY, `${matchedBot.id}:${bj.day}`, 1],
+          ['SET', BOT_UPDATED_KEY, bj.dateStr]
+        ]);
+      } catch (err) {
+        console.error('Failed to record direct bot hit in Upstash Redis:', err);
+      }
+    } else {
+      if (!inMemoryStats.bots) inMemoryStats.bots = {};
+      if (!inMemoryStats.bots[matchedBot.id]) {
+        inMemoryStats.bots[matchedBot.id] = {
+          name: matchedBot.name,
+          firstSeen: bj.full,
+          actionNote: '（直访统计接口）',
+          firstPageSeen: '同时',
+          dailyPages: {}
+        };
+      }
+      inMemoryStats.bots[matchedBot.id].dailyPages[bj.day] =
+        (inMemoryStats.bots[matchedBot.id].dailyPages[bj.day] || 0) + 1;
+      inMemoryStats.lastUpdated = bj.dateStr;
     }
-    stats.bots[matchedBot.id].dailyPages[bj.day] = (stats.bots[matchedBot.id].dailyPages[bj.day] || 0) + 1;
-    stats.lastUpdated = bj.dateStr;
-    await saveStatsToRedis(stats);
   }
 
-  return res.status(200).json(stats);
+  const mergedStats = await getMergedStatsFromRedis();
+  return res.status(200).json(mergedStats);
 }
