@@ -2,8 +2,8 @@
 // All factual entities verified against authoritative geographic, biological, and historical records.
 
 export const DAILY_GAME_DATA = {
-  gameNumber: 127,
-  date: "2026-12-30",
+  gameNumber: 130,
+  date: "2027-01-02",
   prompts: [
     {
         "id": 1,
